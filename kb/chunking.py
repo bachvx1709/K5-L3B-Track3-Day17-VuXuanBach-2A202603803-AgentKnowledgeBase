@@ -32,6 +32,24 @@ def fixed_chunks(page: dict, size: int = 1200, overlap: int = 200) -> list[dict]
     return out
 
 
+def _split_body(body: str, max_chars: int) -> list[str]:
+    """Split a long section body on blank lines into pieces of at most ~max_chars."""
+    if len(body) <= max_chars:
+        return [body]
+    pieces, current, cur_len = [], [], 0
+    for para in (p.strip() for p in re.split(r"\n\s*\n", body) if p.strip()):
+        sep = 2 if current else 0
+        if current and cur_len + sep + len(para) > max_chars:
+            pieces.append("\n\n".join(current))
+            current, cur_len = [para], len(para)
+        else:
+            current.append(para)
+            cur_len += sep + len(para)
+    if current:
+        pieces.append("\n\n".join(current))
+    return pieces
+
+
 def heading_chunks(page: dict, max_chars: int = 2000) -> list[dict]:
     """One chunk per section, text prefixed with its breadcrumb.
 
@@ -45,8 +63,40 @@ def heading_chunks(page: dict, max_chars: int = 2000) -> list[dict]:
         most ~max_chars, each piece keeping the same breadcrumb.
       * Chunk text = breadcrumb + "\\n\\n" + body. Use _chunk() to build the dict.
     """
-    # Part 2 — TODO: walk the lines, track the heading path, flush a chunk per section
-    raise NotImplementedError("TODO(Part 2): walk the lines, track the heading path, flush a chunk per section")
+    chunks: list[dict] = []
+    path: list[tuple[int, str]] = []
+    buf: list[str] = []
+    in_code = False
+
+    def flush() -> None:
+        body = "\n".join(buf).strip()
+        buf.clear()
+        if not body:
+            return
+        crumb = " > ".join([page["title"]] + [text for _, text in path])
+        for piece in _split_body(body, max_chars):
+            chunks.append(_chunk(page, len(chunks), crumb, f"{crumb}\n\n{piece}"))
+
+    for line in page["markdown"].splitlines():
+        if _FENCE.match(line.lstrip()):
+            in_code = not in_code
+            buf.append(line)
+            continue
+        match = None if in_code else _HEADING.match(line)
+        if match:
+            flush()
+            level = len(match.group(1))
+            if level == 1:
+                path.clear()
+            else:
+                while path and path[-1][0] >= level:
+                    path.pop()
+                path.append((level, match.group(2).strip()))
+        else:
+            buf.append(line)
+
+    flush()
+    return chunks
 
 
 def _chunk(page: dict, i: int, breadcrumb: str, text: str) -> dict:
