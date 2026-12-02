@@ -12,11 +12,15 @@ Global/community summaries (Edge et al., 2024) are a stretch goal; this is the *
 from __future__ import annotations
 
 import argparse
+import json
 import re
 from collections import deque
 from functools import lru_cache
 
-from . import llm
+import networkx as nx
+
+from . import config, llm
+from .crawl import load_pages
 from .flat_rag import generate
 from .graph_build import canon, load
 from .retriever import get_retriever, tokenize
@@ -204,14 +208,113 @@ def related(entity: str, g=None) -> list[str]:
     return sorted(set(out))
 
 
+# ------------------------------------------------------- bonus: global summaries
+COMMUNITIES_FILE = config.OUT / "community_summaries.json"
+
+COMMUNITY_SYSTEM = """You summarize one community of the Graph Nexus SDK knowledge graph.
+Write a concise factual summary covering the community's pages, APIs, options, defaults,
+limitations, and cross-page differences. Preserve exact API names, complete lists (such as
+unsupported languages or centrality measures), and [slug] citations for key facts."""
+
+GLOBAL_MAP_SYSTEM = """You extract relevant facts from one Graph Nexus community summary to help answer a question.
+Reply with one JSON object and nothing else:
+{"score": <integer 0 to 10>, "points": "<concise bullet points with [slug] citations; empty if score is 0>", "pages": ["<slug>", ...]}.
+Use ONLY facts stated in the summary. Score 0 if the community has nothing relevant."""
+
+
+def build_community_summaries(g=None, force: bool = False) -> tuple[list[dict], dict]:
+    """Group the graph with Louvain communities and summarize each community (fast tier)."""
+    if COMMUNITIES_FILE.exists() and not force:
+        return json.loads(COMMUNITIES_FILE.read_text()), {"cached": True}
+
+    g = g or graph()
+    ug = nx.Graph()
+    for u, v, d in g.edges(data=True):
+        if d.get("relation") in SKIP_RELATIONS:
+            continue
+        ug.add_edge(u, v, weight=(ug[u][v]["weight"] + 1) if ug.has_edge(u, v) else 1)
+
+    comms = sorted(nx.community.louvain_communities(ug, weight="weight", seed=42), key=len, reverse=True)
+    pages_by_slug = {p["slug"]: p for p in load_pages()}
+
+    prompts, meta = [], []
+    for cid, comm_nodes in enumerate(comms):
+        page_slugs = sorted(n[5:] for n in comm_nodes if n.startswith("page:") and n[5:] in pages_by_slug)
+        llm_edges, other_edges = [], []
+        for u, v, d in g.edges(data=True):
+            if u in comm_nodes and v in comm_nodes and d.get("relation") not in SKIP_RELATIONS:
+                line = f"{_label(g, u)} -[{d['relation']}]-> {_label(g, v)} [{d.get('source', '')}]"
+                if d.get("evidence"):
+                    line += f' "{d["evidence"]}"'
+                (llm_edges if d.get("layer") == "llm" else other_edges).append(line)
+
+        per_page = min(4800, 14000 // max(1, len(page_slugs)))
+        excerpts = [f"[{s}] {pages_by_slug[s]['title']}\n{pages_by_slug[s]['markdown'][:per_page]}"
+                    for s in page_slugs]
+        facts_text = "\n".join((llm_edges + other_edges)[:50]) or "(none)"
+        prompts.append(
+            f"Community C{cid:02d} ({len(comm_nodes)} nodes, {len(page_slugs)} pages)\n\n"
+            f"Graph relations:\n{facts_text}\n\n"
+            f"Page excerpts:\n" + ("\n\n".join(excerpts) or "(none)")
+        )
+        meta.append((cid, len(comm_nodes), page_slugs))
+
+    llm.reset_usage()
+    summaries = llm.pmap(lambda p: llm.chat(p, system=COMMUNITY_SYSTEM, tier="fast", max_tokens=4000).strip(), prompts)
+    u = llm.reset_usage()
+    out = [{"id": cid, "nodes": n_cnt, "pages": p_slugs, "summary": summ}
+           for (cid, n_cnt, p_slugs), summ in zip(meta, summaries)]
+    COMMUNITIES_FILE.write_text(json.dumps(out, indent=1, ensure_ascii=False))
+    stats = {"communities": len(out), "calls": u.calls, "input_tokens": u.input_tokens,
+             "output_tokens": u.output_tokens, "cost_usd": round(u.cost_usd(), 4)}
+    return out, stats
+
+
+def global_answer(question: str, top_k: int = 6) -> dict:
+    """GraphRAG Global Search (map-reduce over Louvain community summaries)."""
+    communities, _ = build_community_summaries()
+    known = {p["slug"] for p in load_pages()}
+
+    def _map_one(c: dict) -> tuple[int, str, list[str]]:
+        prompt = f"Question: {question}\n\nCommunity C{c['id']:02d} (pages: {', '.join(c['pages'])}):\n{c['summary']}"
+        raw = llm.chat(prompt, system=GLOBAL_MAP_SYSTEM, tier="fast", max_tokens=1500)
+        data = llm.parse_json(raw, default={})
+        if not isinstance(data, dict):
+            return 0, "", []
+        try:
+            score = int(data.get("score", 0))
+        except (TypeError, ValueError):
+            score = 0
+        points = str(data.get("points") or "").strip()
+        pgs = [str(s).strip() for s in (data.get("pages") or []) if str(s).strip() in known]
+        return score, points, pgs
+
+    mapped = llm.pmap(_map_one, communities)
+    relevant = sorted([(sc, pts, pgs, c["id"]) for (sc, pts, pgs), c in zip(mapped, communities)
+                       if sc > 0 and pts], key=lambda x: -x[0])[:top_k]
+
+    context = "\n\n".join(f"[Community C{cid:02d}, score={sc}]\n{pts}" for sc, pts, _, cid in relevant)
+    cited = list(dict.fromkeys(
+        [s for _, _, pgs, _ in relevant for s in pgs]
+        + [s for s in re.findall(r"\[([a-z0-9][a-z0-9-]*)", context) if s in known]
+    ))
+    return {"answer": generate(question, context) if context else generate(question, "No relevant community summaries."),
+            "pages": cited, "communities_used": len(relevant), "context_tokens": llm.approx_tokens(context)}
+
+
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("question", nargs="*")
     ap.add_argument("--related")
     ap.add_argument("--hybrid", action="store_true")
+    ap.add_argument("--global", dest="use_global", action="store_true", help="Global search over Louvain communities")
     args = ap.parse_args()
     if args.related:
         print("\n".join(related(args.related)) or "(no semantic edges: did you build with the LLM layer?)")
+    elif args.use_global:
+        q = " ".join(args.question) or "Which centrality measures use link direction?"
+        out = global_answer(q)
+        print(out["answer"], "\n\npages:", ", ".join(out["pages"]), "| communities_used:", out["communities_used"])
     else:
         q = " ".join(args.question) or "Can I use the 3D view together with map mode?"
         out = answer(q, hybrid=args.hybrid)
